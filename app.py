@@ -10,8 +10,9 @@ import sys
 import time
 
 from flask import (Flask, abort, g, jsonify, redirect, render_template,
-                   request, send_file, session, url_for)
+                    request, send_file, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
+from flask_talisman import Talisman
 
 import database as db
 import excel_tools as xl
@@ -37,10 +38,30 @@ app.config.update(
 )
 
 # ------------------------------------------------------------------
-# الحماية والأمان
+# الحماية والأمان — Flask-Talisman
 # ------------------------------------------------------------------
+csp = {
+    "default-src": "'self'",
+    "script-src": "'self' 'unsafe-inline'",
+    "style-src": "'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src": "'self' https://fonts.gstatic.com",
+    "img-src": "'self' data:",
+    "connect-src": "'self'",
+}
+Talisman(
+    app,
+    force_https=False,
+    strict_transport_security=False,
+    content_security_policy=csp,
+    referrer_policy="strict-origin-when-cross-origin",
+    x_content_type_options=True,
+    x_xss_protection=True,
+    frame_options="DENY",
+)
 
+# ------------------------------------------------------------------
 # Rate limiting بسيط
+# ------------------------------------------------------------------
 _login_attempts = collections.defaultdict(lambda: collections.deque())
 LOGIN_MAX = 5
 LOGIN_WINDOW = 300  # 5 دقائق
@@ -56,20 +77,6 @@ def _check_rate_limit(ip):
 
 def _record_login_attempt(ip):
     _login_attempts[ip].append(time.time())
-
-
-@app.after_request
-def _security_headers(response):
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["X-XSS-Protection"] = "1; mode=block"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-        "font-src 'self'; connect-src 'self'"
-    )
-    return response
 
 
 def _sanitize(value):
@@ -509,15 +516,17 @@ def journal_filters(args):
 @app.route("/api/journal")
 def api_journal_list():
     where, args_ = journal_filters(request.args)
-    limit = min(int(request.args.get("limit", 500)), 2000)
+    limit = min(int(request.args.get("limit", 100)), 500)
+    offset = int(request.args.get("offset", 0))
     ids = db.query(
         f"""SELECT je.id FROM journal_entries je {where}
             ORDER BY je.entry_date DESC, CAST(je.movement_no AS INTEGER) DESC
-            LIMIT {limit}""",
-        args_,
+            LIMIT ? OFFSET ?""",
+        args_ + [limit, offset],
     )
     entries = [_entry_full(r["id"]) for r in ids]
-    return jsonify(entries=[e for e in entries if e], truncated=len(ids) >= limit)
+    total = db.query_one(f"SELECT COUNT(*) c FROM journal_entries je {where}", args_)["c"]
+    return jsonify(entries=[e for e in entries if e], total=total, limit=limit, offset=offset)
 
 
 @app.route("/api/journal", methods=["POST"])
@@ -729,7 +738,7 @@ def api_journal_import():
 # APIs — الأستاذ العام
 # ------------------------------------------------------------------
 
-def ledger_query(acc_no, f, t, region):
+def ledger_query(acc_no, f, t, region, limit=None, offset=None):
     acc = db.query_one("SELECT * FROM accounts WHERE acc_no=?", (acc_no,))
     if not acc:
         return None, "رقم الحساب غير موجود"
@@ -757,14 +766,16 @@ def ledger_query(acc_no, f, t, region):
     if t:
         where_p.append("je.entry_date <= ?")
         args_p.append(t)
-    rows = db.query(
-        f"""SELECT je.entry_date AS date, je.movement_no, je.description, je.region,
+    where_clause = " AND ".join(where_p)
+    query = f"""SELECT je.entry_date AS date, je.movement_no, je.description, je.region,
                    jl.debit, jl.credit
-            FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id
-            WHERE {' AND '.join(where_p)}
-            ORDER BY je.entry_date, je.id, jl.id""",
-        args_p,
-    )
+           FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id
+           WHERE {where_clause}
+           ORDER BY je.entry_date, je.id, jl.id"""
+    if limit is not None:
+        query += " LIMIT ? OFFSET ?"
+        args_p = args_p + [limit, offset if offset else 0]
+    rows = db.query(query, args_p)
     balance = round(opening_net, 2)
     td = tc = 0.0
     out = []
@@ -777,7 +788,12 @@ def ledger_query(acc_no, f, t, region):
         rw["balance"] = balance
         out.append(rw)
     totals = {"debit": round(td, 2), "credit": round(tc, 2), "balance": round(balance, 2)}
-    return {"account": acc, "opening": round(opening_net, 2), "rows": out, "totals": totals}, None
+    count_args = args_p[:-2] if limit is not None else args_p
+    total_count = db.query_one(
+        f"SELECT COUNT(*) c FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id WHERE {where_clause}",
+        count_args
+    )["c"]
+    return {"account": acc, "opening": round(opening_net, 2), "rows": out, "totals": totals, "total": total_count}, None
 
 
 @app.route("/api/ledger")
@@ -786,9 +802,11 @@ def api_ledger():
     f = (request.args.get("from") or "").strip()
     t = (request.args.get("to") or "").strip()
     region = (request.args.get("region") or "").strip()
+    limit = min(int(request.args.get("limit", 200)), 1000)
+    offset = int(request.args.get("offset", 0))
     if not acc_no:
         return jsonify(error="اختر رقم الحساب"), 400
-    result, err = ledger_query(acc_no, f, t, region)
+    result, err = ledger_query(acc_no, f, t, region, limit=limit, offset=offset)
     if err:
         return jsonify(error=err), 404
     return jsonify(result)
@@ -799,32 +817,47 @@ def api_ledger():
 # ------------------------------------------------------------------
 
 def trial_query(f, t, region):
-    region_sql = "AND je.region=?" if region else ""
-    base_args = [region] if region else []
+    where_parts = ["je.status='posted'"]
+    args = []
+    if region:
+        where_parts.append("je.region=?")
+        args.append(region)
+    if f:
+        where_parts.append("je.entry_date<?")
+        args.append(f)
+    where_clause = " AND ".join(where_parts)
 
     openings = db.query(
         f"""SELECT a.id, a.acc_no, a.name, a.opening_balance ob,
                    COALESCE(SUM(jl.debit - jl.credit),0) pre
-            FROM accounts a
-            LEFT JOIN journal_lines jl ON jl.account_id=a.id
-            LEFT JOIN journal_entries je ON je.id=jl.entry_id
-                 AND je.status='posted' {('AND je.region=?' if region else '')}
-                 {('AND je.entry_date<?' if f else '')}
-            GROUP BY a.id""",
-        base_args + ([f] if f else []),
+           FROM accounts a
+           LEFT JOIN journal_lines jl ON jl.account_id=a.id
+           LEFT JOIN journal_entries je ON je.id=jl.entry_id AND {where_clause}
+           GROUP BY a.id""",
+        args,
     )
+
+    period_where = ["je.status='posted'"]
+    period_args = []
+    if f:
+        period_where.append("je.entry_date>=?")
+        period_args.append(f)
+    if t:
+        period_where.append("je.entry_date<=?")
+        period_args.append(t)
+    if region:
+        period_where.append("je.region=?")
+        period_args.append(region)
+    period_where_clause = " AND ".join(period_where)
 
     period = {
         r["account_id"]: r
         for r in db.query(
             f"""SELECT jl.account_id, SUM(jl.debit) d, SUM(jl.credit) c
                 FROM journal_lines jl JOIN journal_entries je ON je.id=jl.entry_id
-                WHERE je.status='posted'
-                  {('AND je.entry_date>=?' if f else '')}
-                  {('AND je.entry_date<=?' if t else '')}
-                  {region_sql}
+                WHERE {period_where_clause}
                 GROUP BY jl.account_id""",
-            ([f] if f else []) + ([t] if t else []) + base_args,
+            period_args,
         )
     }
 
@@ -1006,23 +1039,23 @@ def income_query(f, t, region):
 
 def _balances_asof(t, region):
     """الرصيد النهائي لكل الحسابات حتى تاريخ t (+ المنطقة)"""
-    where, params = [], []
+    where = ["je.status='posted'"]
+    params = []
     if region:
         where.append("je.region=?")
         params.append(region)
     if t:
         where.append("je.entry_date<=?")
         params.append(t)
-    cond = (" AND " + " AND ".join(where)) if where else ""
+    cond = " AND ".join(where)
     rows = db.query(
         f"""SELECT a.id, a.acc_no, a.name, a.type, a.opening_balance ob,
                    COALESCE(SUM(jl.debit - jl.credit), 0) mv
-            FROM accounts a
-            LEFT JOIN journal_lines jl ON jl.account_id = a.id
-            LEFT JOIN journal_entries je ON je.id = jl.entry_id
-                 AND je.status='posted'{cond}
-            GROUP BY a.id
-            ORDER BY CAST(a.acc_no AS INTEGER), a.acc_no""",
+           FROM accounts a
+           LEFT JOIN journal_lines jl ON jl.account_id = a.id
+           LEFT JOIN journal_entries je ON je.id = jl.entry_id AND {cond}
+           GROUP BY a.id
+           ORDER BY CAST(a.acc_no AS INTEGER), a.acc_no""",
         params,
     )
     return {r["acc_no"]: {"id": r["id"], "acc_no": r["acc_no"], "name": r["name"],
@@ -1073,19 +1106,22 @@ def cashflow_query(f, t, region):
         ob = db.query_one("SELECT opening_balance FROM accounts WHERE id=?", (a["id"],))["opening_balance"] or 0
         opening = ob
         if region or f:
-            cond, params = ["jl.account_id=?", "je.status='posted'"], [a["id"]]
+            cond = ["jl.account_id=?", "je.status='posted'"]
+            params = [a["id"]]
             if f:
                 cond.append("je.entry_date<?")
                 params.append(f)
             if region:
                 cond.append("je.region=?")
                 params.append(region)
+            where_clause = " AND ".join(cond)
             opening += (db.query_one(
                 f"SELECT COALESCE(SUM(jl.debit - jl.credit), 0) s FROM journal_lines jl "
-                f"JOIN journal_entries je ON je.id = jl.entry_id WHERE {' AND '.join(cond)}",
+                f"JOIN journal_entries je ON je.id = jl.entry_id WHERE {where_clause}",
                 params)["s"] or 0)
         inflow = outflow = 0.0
-        cond, params = ["jl.account_id=?", "je.status='posted'"], [a["id"]]
+        cond = ["jl.account_id=?", "je.status='posted'"]
+        params = [a["id"]]
         if f:
             cond.append("je.entry_date>=?")
             params.append(f)
@@ -1095,11 +1131,12 @@ def cashflow_query(f, t, region):
         if region:
             cond.append("je.region=?")
             params.append(region)
+        where_clause = " AND ".join(cond)
         s = db.query_one(
             f"""SELECT COALESCE(SUM(CASE WHEN jl.debit > 0 THEN jl.debit ELSE 0 END), 0) i,
                        COALESCE(SUM(CASE WHEN jl.credit > 0 THEN jl.credit ELSE 0 END), 0) o
-                FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id
-                WHERE {' AND '.join(cond)}""",
+               FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id
+               WHERE {where_clause}""",
             params,
         )
         inflow, outflow = round(s["i"], 2), round(s["o"], 2)
