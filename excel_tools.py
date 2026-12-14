@@ -320,7 +320,9 @@ SYN_JOURNAL = {
 
 def read_accounts_template(stream):
     """يقرأ دليل حسابات.xlsx ويرجع (قائمة صفوف, أخطاء)"""
-    wb = load_workbook(stream, data_only=True)
+    # نقرأ الملف في BytesIO: بعض إصدارات بايثون تُعطي SpooledTemporaryFile
+    # بدون seekable() فيفشل openpyxl مع ملفات الرفع المباشرة
+    wb = load_workbook(io.BytesIO(stream.read()), data_only=True)
     ws = wb.active
     errors, out = [], []
     hdr_row, hmap, score = find_header(ws, SYN_ACCOUNTS)
@@ -342,7 +344,9 @@ def read_accounts_template(stream):
 
 def read_journal_template(stream):
     """يقرأ دفتر اليومية.xlsx ويرجع (مجموعات القيود, أخطاء)"""
-    wb = load_workbook(stream, data_only=True)
+    # نقرأ الملف في BytesIO: بعض إصدارات بايثون تُعطي SpooledTemporaryFile
+    # بدون seekable() فيفشل openpyxl مع ملفات الرفع المباشرة
+    wb = load_workbook(io.BytesIO(stream.read()), data_only=True)
     ws = wb.active
     errors, groups, order = [], {}, []
     hdr_row, hmap, score = find_header(ws, SYN_JOURNAL)

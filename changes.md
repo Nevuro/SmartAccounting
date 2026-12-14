@@ -238,7 +238,38 @@ All changes tested and verified:
 
 ```bash
 pip install -r requirements.txt
-python app.py
-# Open http://localhost:5000
+waitress-serve --listen=127.0.0.1:8000 wsgi:application
+# Open http://127.0.0.1:8000
 # Demo users: admin/admin123, ahmed/ahmed123, viewer/viewer123
 ```
+
+---
+
+# إصلاحات ١٤ ديسمبر ٢٠٢٦
+
+## 1. `requests` في `requirements.txt`
+`test_system.py` كان يستورد `requests` ولا أحد يعلنه. أُضيف `requests>=2.31`.
+
+## 2. مسار تشغيل واحد
+- حُذف بلوك `app.run(...)` من نهاية `app.py` (كان يشغّل سيرفر التطوير على `0.0.0.0`).
+- `wsgi.py` صار نقطة الدخول الوحيدة: `wsgi:application`، بدون سيرفر تطوير داخلي.
+- الأمر الموثّق: `waitress-serve --listen=127.0.0.1:8000 wsgi:application` (و`gunicorn -b 127.0.0.1:8000 wsgi:application` على لينكس).
+- `waitress>=3.0` أُضيف إلى `requirements.txt`، وREADME حُدّث.
+- متغير `SMART_INSTANCE_DIR` (اختياري) يحدد مجلد قاعدة البيانات بدل `instance/`.
+
+## 3. المبالغ: Decimal بدل `round()` على float
+- `money()` / `money_float()` / `dsum()` في `app.py`: كل كتابة مالية وكل جمع في التقارير يمر عبر `Decimal` بخانتين و`ROUND_HALF_UP`.
+- `_validate_entry_payload` يقارن المدين والدائن بدقة تامة (بدل سماحية `0.004`)، وكذلك الترحيل والاستيراد.
+- نوع التخزين لم يتغيّر: الأعمدة تبقى `REAL`، ولا يوجد تحويل لأي صف موجود.
+
+## 4. محدد محاولات الدخول في قاعدة البيانات
+- العدّاد انتقل من ذاكرة العملية إلى جدول `settings` (مفتاح `login_fail:<ip>`) عبر `db.delete_setting()` الجديدة.
+- ٥ محاولات في ٥ دقائق لكل IP، ولا يُصفَّر عند إعادة التشغيل ولا يختلف بين workers.
+
+## 5. سكربت الدخان (`test_system.py`)
+- يشغّل نسخة معزولة على قاعدة مؤقتة ومنفذ حر ثم يقفلها ويحذفها (لا يلمس `instance/accounting.db`).
+- رقم الحساب صار فريدًا لكل تشغيل (`T<hex>`)، وملفات الاستيراد تُبنى داخل السكربت بدل مسارات `C:\Users\Boney\...`.
+- أقسام جديدة: دقة المبالغ، ومحدد محاولات الدخول مع إعادة تشغيل السيرفر.
+- `excel_tools`: قراءة ملفات الرفع عبر `BytesIO` (بعض إصدارات بايثون تعطي `SpooledTemporaryFile` بلا `seekable()` فيفشل `openpyxl`).
+
+**النتيجة:** `python test_system.py` → ١٧٢ فحصًا ناجحًا.

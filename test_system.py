@@ -1,15 +1,38 @@
 # -*- coding: utf-8 -*-
-"""اختبار شامل للنظام المحاسبي"""
+"""اختبار شامل للنظام المحاسبي
+
+بدون أي إعداد: يشغّل نسخة معزولة من التطبيق على قاعدة بيانات مؤقتة ومنفذ حر،
+يجري الاختبارات عليها، ثم يقفلها ويحذف القاعدة.
+لتجربة سيرفر شغّال بالفعل: TEST_BASE=http://127.0.0.1:8000 python test_system.py
+للاحتفاظ بقاعدة الاختبار للمراجعة: SMART_KEEP_TEST_DB=1
+"""
+import atexit
 import io
 import os
+import shutil
+import socket
+import sqlite3 as _sqlite3
+import subprocess
 import sys
+import tempfile
+import time
+import uuid
+
 import requests
 import openpyxl
 
 sys.stdout.reconfigure(encoding="utf-8")
-BASE = os.environ.get("TEST_BASE", "http://localhost:5000")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUN_ID = uuid.uuid4().hex[:6]          # يمنع تعارض أرقام الحسابات بين التشغيلات
+ACC_NO = f"T{RUN_ID}"                  # رقم حساب فريد لكل تشغيل
 ok_count = 0
 fail = []
+
+# مجلد قاعدة البيانات المؤقتة — None عند الاختبار على سيرفر خارجي
+INSTANCE_DIR = None
+DB_FILE = None
+_proc = None
 
 
 def check(name, cond, extra=""):
@@ -22,7 +45,91 @@ def check(name, cond, extra=""):
         print(f"  ✖ {name} {extra}")
 
 
-s = requests.Session()
+def _free_port():
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        return sk.getsockname()[1]
+
+
+def _wait_ready(url, timeout=90):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if requests.get(url + "/login", timeout=2).status_code < 500:
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(0.3)
+    return False
+
+
+def launch(instance_dir=None):
+    """يشغّل التطبيق (wsgi:application) على قاعدة مؤقتة ويرجع عنوانه."""
+    global INSTANCE_DIR, DB_FILE, _proc
+    if instance_dir is None:
+        INSTANCE_DIR = tempfile.mkdtemp(prefix="smartacct-test-")
+    else:
+        INSTANCE_DIR = instance_dir
+    DB_FILE = os.path.join(INSTANCE_DIR, "accounting.db")
+    port = _free_port()
+    env = dict(os.environ, SMART_INSTANCE_DIR=INSTANCE_DIR)
+    code = (
+        "from waitress import serve\n"
+        "from wsgi import application\n"
+        f"serve(application, host='127.0.0.1', port={port}, _quiet=True)\n"
+    )
+    _proc = subprocess.Popen([sys.executable, "-c", code], cwd=HERE, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    url = f"http://127.0.0.1:{port}"
+    if not _wait_ready(url):
+        out = b""
+        try:
+            _proc.kill()
+            out = _proc.communicate(timeout=5)[0]
+        except Exception:
+            pass
+        raise SystemExit("تعذر تشغيل السيرفر المؤقت:\n" + out.decode("utf-8", "replace"))
+    return url
+
+
+def shutdown(remove=True):
+    global _proc
+    if _proc is not None:
+        _proc.terminate()
+        try:
+            _proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            _proc.kill()
+        _proc = None
+    if remove and INSTANCE_DIR and os.environ.get("SMART_KEEP_TEST_DB") != "1":
+        shutil.rmtree(INSTANCE_DIR, ignore_errors=True)
+
+
+class Session(requests.Session):
+    """جلسة تتعامل مع كوكي Secure على http محلي
+
+    التطبيق يضع SESSION_COOKIE_SECURE (من Talisman)، والمتصفحات تقبلها على
+    localhost، لكن مكتبة requests ترفض إرسال كوكي Secure على http فتضيع الجلسة.
+    هنا نُزيل العلامة للاختبار المحلي فقط — سلوك الإنتاج كما هو.
+    """
+
+    def prepare_request(self, request):
+        for c in self.cookies:
+            c.secure = False
+        return super().prepare_request(request)
+
+
+BASE = os.environ.get("TEST_BASE")
+if BASE:
+    INSTANCE_DIR = os.path.join(HERE, "instance")
+    DB_FILE = os.path.join(INSTANCE_DIR, "accounting.db")
+    print(f"== اختبار على سيرفر خارجي: {BASE} ==")
+else:
+    BASE = launch()
+    atexit.register(shutdown)
+    print(f"== نسخة معزولة على قاعدة مؤقتة: {INSTANCE_DIR} ==")
+
+s = Session()
 
 print("== المصادقة ==")
 r = s.post(BASE + "/login", data={"username": "admin", "password": "wrong"}, allow_redirects=False)
@@ -33,7 +140,7 @@ r = s.get(BASE + "/")
 check("لوحة التحكم تفتح", r.status_code == 200 and "أحمد عبدالله" in r.text)
 
 print("== الصلاحيات ==")
-sv = requests.Session()
+sv = Session()
 sv.post(BASE + "/login", data={"username": "viewer", "password": "viewer123"})
 r = sv.get(BASE + "/api/accounts")
 check("viewer يقرأ الحسابات", r.status_code == 200)
@@ -42,19 +149,19 @@ check("viewer ممنوع من الإضافة (403)", r.status_code == 403)
 r = sv.get(BASE + "/users", allow_redirects=False)
 check("viewer ممنوع من صفحة المستخدمين", r.status_code == 302 or r.status_code == 403)
 
-anon = requests.Session()
+anon = Session()
 r = anon.get(BASE + "/api/journal")
 check("زائر بدون دخول => 401 JSON", r.status_code == 401)
 r = anon.get(BASE + "/journal", allow_redirects=False)
 check("زائر => تحويل لصفحة الدخول", r.status_code == 302)
 
 print("== دليل الحسابات ==")
-r = s.post(BASE + "/api/accounts", json={"acc_no": "8888", "name": "حساب اختبار", "type": "أصول", "opening_balance": 100})
-check("إضافة حساب", r.json().get("ok"))
+r = s.post(BASE + "/api/accounts", json={"acc_no": ACC_NO, "name": "حساب اختبار", "type": "أصول", "opening_balance": 100})
+check("إضافة حساب", r.status_code == 200 and r.json().get("ok"), r.text[:150])
 acc_id = r.json()["id"]
-r = s.post(BASE + "/api/accounts", json={"acc_no": "8888", "name": "مكرر"})
+r = s.post(BASE + "/api/accounts", json={"acc_no": ACC_NO, "name": "مكرر"})
 check("منع تكرار رقم الحساب", r.status_code == 400)
-r = s.put(BASE + f"/api/accounts/{acc_id}", json={"acc_no": "8888", "name": "حساب اختبار معدل", "type": "أخرى", "opening_balance": 250})
+r = s.put(BASE + f"/api/accounts/{acc_id}", json={"acc_no": ACC_NO, "name": "حساب اختبار معدل", "type": "أخرى", "opening_balance": 250})
 check("تعديل حساب", r.json().get("ok"))
 r = s.delete(BASE + f"/api/accounts/{acc_id}")
 check("حذف حساب غير مستخدم", r.json().get("ok"))
@@ -209,26 +316,37 @@ check("تصدير ميزان المراجعة", "ميزان المراجعة" ==
 wb = load_xl("/accounts/export.xlsx")
 check("تصدير دليل الحسابات", wb.active.title == "دليل حسابات")
 
-print("== الاستيراد من القوالب (ملفاتك الأصلية) ==")
-with open(r"C:\Users\Boney\Desktop\2023\دليل حسابات.xlsx", "rb") as fp:
-    r = s.post(BASE + "/api/accounts/import", files={"file": ("دليل حسابات.xlsx", fp)})
+print("== الاستيراد من ملفات إكسيل ==")
+# ملف دليل حسابات بنفس شكل القالب (يُبنى وقت التشغيل، لا يعتمد على ملف على الجهاز)
+wb_acc = openpyxl.Workbook()
+ws_acc = wb_acc.active
+ws_acc.append(["رقم الحساب", "اسم الحساب", "النوع", "رصيد افتتاحي"])
+ws_acc.append([ACC_NO, "حساب مستورد للاختبار", "أخرى", 1250.5])
+ws_acc.append(["1101", "الصندوق", "أصول", 0])
+buf_acc = io.BytesIO()
+wb_acc.save(buf_acc)
+buf_acc.seek(0)
+r = s.post(BASE + "/api/accounts/import", files={"file": ("دليل حسابات.xlsx", buf_acc)})
 d = r.json()
-check("استيراد دليل حسابات (قالبك)", r.status_code == 200, r.text[:150])
+check("استيراد دليل حسابات", r.status_code == 200 and d.get("added") == 1, r.text[:150])
 accounts = s.get(BASE + "/api/accounts").json()["accounts"]
 ids = {a["acc_no"]: a["id"] for a in accounts}
+imported = next((a for a in accounts if a["acc_no"] == ACC_NO), None)
+check("الحساب المستورد موجود برصيده الصحيح",
+      imported is not None and imported["opening_balance"] == 1250.5, str(imported))
 
-# نصنع ملف يومية ممتلئ ونستورده
-src = openpyxl.load_workbook(r"C:\Users\Boney\Desktop\2023\دفتر اليومية.xlsx")
+# نصنع ملف يومية ممتلئ بنفس شكل القالب ونستورده
+src = openpyxl.Workbook()
 wsm = src.active
+wsm.append(["رقم الحركة", "التاريخ", "مدين", "دائن", "إسم الحساب", "رقم الحساب", "البيان"])
 data_rows = [
     ["50", "2026-08-20", 700, 0, "الصندوق", "1101", "تحصيل نقدي من عميل"],
     ["50", "2026-08-20", 0, 700, "العملاء (المدينون)", "1201", ""],
     ["51", "20/08/2026", 200, 0, "", "5107", "قرطاسية"],
     ["51", "", 0, 200, "الخزينة", "1101", ""],
 ]
-for i, row in enumerate(data_rows, start=2):
-    for j, v in enumerate(row, start=1):
-        wsm.cell(row=i, column=j, value=v)
+for row in data_rows:
+    wsm.append(row)
 buf = io.BytesIO()
 src.save(buf)
 buf.seek(0)
@@ -236,7 +354,7 @@ r = s.post(BASE + "/api/journal/import",
            files={"file": ("دفتر اليومية.xlsx", buf)},
            data={"region": "المنطقة الجنوبية", "post": "1"})
 d = r.json()
-check("استيراد قيود من قالبك", d.get("added") == 2, r.text[:200])
+check("استيراد قيود من ملف إكسيل", d.get("added") == 2, r.text[:200])
 check("استيراد أنشأ قيود مرحلة متوازنة", d.get("drafts") == 0)
 r = s.get(BASE + "/api/journal?q=تحصيل نقدي")
 imp = [e for e in r.json()["entries"] if e["movement_no"] == "50"]
@@ -360,15 +478,19 @@ r = sv.post(BASE + "/login", data={"username": "viewer", "password": "viewer123"
 check("القديمة مبتشتغلش", r.status_code == 200)
 sv.post(BASE + "/login", data={"username": "viewer", "password": "viewer999"})
 
-# إعادة كلمة مرور viewer إلى الأصلية حتى لا تتأثر التشغيلات التالية على السيرفر الحي
-import sqlite3 as _sqlite3
-_db = _sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), "instance", "accounting.db"))
-_row = _db.execute("SELECT id FROM users WHERE username='viewer'").fetchone()
-_db.close()
-if _row:
-    s.post(BASE + f"/api/users/{_row[0]}/password", json={"password": "viewer123"})
-    sv = requests.Session()
-    sv.post(BASE + "/login", data={"username": "viewer", "password": "viewer123"})
+# إعادة كلمة مرور viewer إلى الأصلية حتى لا تتأثر التشغيلات التالية
+if DB_FILE and os.path.exists(DB_FILE):
+    _db = _sqlite3.connect(DB_FILE)
+    try:
+        _row = _db.execute("SELECT id FROM users WHERE username='viewer'").fetchone()
+    finally:
+        _db.close()
+    if _row:
+        s.post(BASE + f"/api/users/{_row[0]}/password", json={"password": "viewer123"})
+        sv = Session()
+        sv.post(BASE + "/login", data={"username": "viewer", "password": "viewer123"})
+else:
+    print("   (تخطي إعادة كلمة مرور viewer — لا يمكن قراءة قاعدة البيانات محليًا)")
 
 
 
@@ -489,12 +611,18 @@ check("كل حساب تظهر بياناته", all(a["acc_no"] and a["name"] and
 r = s.get(BASE + "/settings")
 check("صفحة الإعدادات فيها قسم التواقيع", r.status_code == 200 and "التواقيع في التقارير" in r.text)
 _sig_current = None
-with _sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), "instance", "accounting.db")) as _c:
-    _sig_current = _c.execute("SELECT value FROM settings WHERE key='signatures'").fetchone()
-_sig_current = _sig_current[0] if _sig_current else ""
-_sig_names = ["احمد عبدالله", "محمد احمد سيد"]
-check("الاسم الافتراضي الأول موجود", "احمد عبدالله" in _sig_current)
-check("الاسم الافتراضي الثاني موجود", "محمد احمد سيد" in _sig_current)
+if DB_FILE and os.path.exists(DB_FILE):
+    _c = _sqlite3.connect(DB_FILE)
+    try:
+        _row = _c.execute("SELECT value FROM settings WHERE key='signatures'").fetchone()
+        _sig_current = _row[0] if _row else ""
+    finally:
+        _c.close()
+if _sig_current is None:
+    print("   (تخطي فحص التواقيع المخزنة — لا يمكن قراءة قاعدة البيانات محليًا)")
+else:
+    check("الاسم الافتراضي الأول موجود", "احمد عبدالله" in _sig_current)
+    check("الاسم الافتراضي الثاني موجود", "محمد احمد سيد" in _sig_current)
 
 # تعديل التواقيع وحفظها
 r = s.post(BASE + "/api/settings", json={
@@ -619,6 +747,27 @@ check("القيد المضافة اختفت بعد الاستعادة", not afte
 r = s.get(BASE + "/api/accounts")
 check("النظام يعمل طبيعي بعد الاستعادة", r.status_code == 200)
 
+print("== دقة المبالغ (Decimal بدل round على float) ==")
+ids = {a["acc_no"]: a["id"] for a in s.get(BASE + "/api/accounts").json()["accounts"]}
+prec_mv = f"MV-PREC-{RUN_ID}"
+r = s.post(BASE + "/api/journal", json={
+    "movement_no": prec_mv, "entry_date": "2026-09-01",
+    "region": "المركز الرئيسي", "description": "اختبار تقريب HALF_UP",
+    "entry_type": "عادي", "status": "draft",
+    "lines": [{"account_id": ids["1101"], "debit": 1234.565, "credit": 0},
+              {"account_id": ids["1102"], "debit": 0, "credit": 1234.565}]})
+check("قيد بكسور ثلاثة خانات يُقبل", r.status_code == 200, r.text[:150])
+prec = [e for e in s.get(BASE + "/api/journal?q=" + prec_mv).json()["entries"]
+        if e["movement_no"] == prec_mv]
+lines_v = [(l["debit"] or l["credit"]) for l in prec[0]["lines"]] if prec else []
+check("التقريب HALF_UP لخانتين عشريتين", lines_v and all(abs(v - 1234.57) < 1e-9 for v in lines_v),
+      str(lines_v))
+check("إجمالي القيد مقرّب بنفس الطريقة",
+      prec and abs(prec[0]["total_debit"] - prec[0]["total_credit"]) < 1e-9,
+      str(prec[0]["total_debit"] if prec else None))
+if prec:
+    s.delete(BASE + f"/api/journal/{prec[0]['id']}")
+
 print("== مسح الشجرة (دليل الحسابات بالكامل) ==")
 r = sv.post(BASE + "/api/accounts/wipe")
 check("viewer ممنوع من مسح الشجرة", r.status_code == 403)
@@ -635,6 +784,28 @@ r = s.get(BASE + "/api/journal")
 check("اليومية فاضية بعد المسح", len(r.json()["entries"]) == 0, r.text[:150])
 r = s.post(BASE + "/api/accounts/wipe")
 check("مسح على دليل فاضي يرفض", r.status_code == 400, r.text[:150])
+
+print("== محدد محاولات الدخول (محفوظ في قاعدة البيانات) ==")
+# نبدأ بعدّاد نظيف: دخول ناجح يمسح محاولات نفس الـIP
+requests.post(BASE + "/login", data={"username": "admin", "password": "admin123"})
+bad = Session()
+allowed, blocked = 0, False
+for i in range(6):
+    r = bad.post(BASE + "/login", data={"username": "admin", "password": f"wrong-{i}"})
+    if "تم حظر" in r.text:
+        blocked = True
+        break
+    allowed += 1
+check("خمس محاولات خاطئة مسموحة ثم الحظر", allowed == 5 and blocked, f"allowed={allowed} blocked={blocked}")
+
+if _proc is not None:
+    # إعادة تشغيل التطبيق على نفس القاعدة: الحظر يجب أن يصمد (كان يضيع مع الذاكرة)
+    shutdown(remove=False)
+    BASE = launch(INSTANCE_DIR)
+    r = requests.post(BASE + "/login", data={"username": "admin", "password": "admin123"})
+    check("الحظر يصمد بعد إعادة تشغيل السيرفر", "تم حظر" in r.text, r.text[:120])
+else:
+    print("   (تخطي اختبار إعادة التشغيل — سيرفر خارجي)")
 
 print("=" * 46)
 if fail:

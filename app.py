@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """نظام الحسابات المتكامل — محاسب / أحمد عبدالله"""
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
-import collections
 import json
 import os
 import re
@@ -19,6 +19,41 @@ import excel_tools as xl
 
 ROLES = {"admin": "مدير النظام", "accountant": "محاسب", "viewer": "مشاهدة فقط"}
 ENTRY_TYPES = ["عادي", "تسوية", "افتتاحي", "إقفال"]
+
+# ------------------------------------------------------------------
+# المبالغ المالية: Decimal بخانتين عشريتين هو مصدر الحقيقة الوحيد
+# ------------------------------------------------------------------
+# كل قيمة مالية تُكتب في قاعدة البيانات أو تُجمَع في تقرير تمر من money().
+# التخزين يبقى REAL كما هو (لا تحويل لأي صف موجود)، لكن التحويل يتم عبر
+# Decimal حتى لا يتراكم خطأ الفاصلة العائمة عند جمع آلاف السطور.
+CENT = Decimal("0.01")
+
+
+def money(value):
+    """يحوّل قيمة مالية إلى Decimal بخانتين عشريتين (ROUND_HALF_UP)."""
+    if isinstance(value, Decimal):
+        d = value
+    elif value is None or value == "":
+        d = Decimal("0")
+    elif isinstance(value, str):
+        s = value.strip().replace(",", "").replace("٫", ".").replace("٬", "")
+        d = Decimal(s) if s else Decimal("0")
+    else:
+        d = Decimal(str(value))
+    return d.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def money_float(value):
+    """القيمة المالية كما تُخزَّن: float من Decimal مقرَّب لخانتين."""
+    return float(money(value))
+
+
+def dsum(values):
+    """جمع مالي دقيق (Decimal) لقيم مخزَّنة أو محسوبة."""
+    total = Decimal("0")
+    for v in values:
+        total += money(v)
+    return total
 
 # في النسخة المجمّعة (EXE) القوالب والملفات الثابتة تُفك داخل مجلد مؤقت _MEIPASS
 if getattr(sys, "frozen", False):
@@ -60,23 +95,49 @@ Talisman(
 )
 
 # ------------------------------------------------------------------
-# Rate limiting بسيط
+# Rate limiting بسيط — محفوظ في جدول settings (مشترك بين كل العمليات)
 # ------------------------------------------------------------------
-_login_attempts = collections.defaultdict(lambda: collections.deque())
+# العدّاد في قاعدة البيانات بدل ذاكرة العملية: لا يُصفَّر عند إعادة التشغيل
+# ولا يختلف من worker لآخر تحت gunicorn/waitress.
 LOGIN_MAX = 5
 LOGIN_WINDOW = 300  # 5 دقائق
+LOGIN_KEY_PREFIX = "login_fail:"
+
+
+def _login_key(ip):
+    return f"{LOGIN_KEY_PREFIX}{ip}"
+
+
+def _recent_failures(ip):
+    """المحاولات الفاشلة داخل النافذة الزمنية فقط (وينظّف القديم)."""
+    raw = db.get_setting(_login_key(ip), "") or ""
+    cutoff = time.time() - LOGIN_WINDOW
+    stamps = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            ts = float(part)
+        except ValueError:
+            continue
+        if ts >= cutoff:
+            stamps.append(ts)
+    return stamps
 
 
 def _check_rate_limit(ip):
-    now = time.time()
-    attempts = _login_attempts[ip]
-    while attempts and attempts[0] < now - LOGIN_WINDOW:
-        attempts.popleft()
-    return len(attempts) < LOGIN_MAX
+    return len(_recent_failures(ip)) < LOGIN_MAX
 
 
 def _record_login_attempt(ip):
-    _login_attempts[ip].append(time.time())
+    stamps = _recent_failures(ip)
+    stamps.append(time.time())
+    db.set_setting(_login_key(ip), ",".join(f"{ts:.3f}" for ts in stamps[-LOGIN_MAX:]))
+
+
+def _clear_login_attempts(ip):
+    db.delete_setting(_login_key(ip))
 
 
 def _sanitize(value):
@@ -184,7 +245,7 @@ def login():
         if user and check_password_hash(user["password_hash"], password):
             session.permanent = True
             session["uid"] = user["id"]
-            _login_attempts[ip].clear()
+            _clear_login_attempts(ip)
             db.audit(user["full_name"], "تسجيل دخول")
             return redirect(url_for("dashboard"))
         _record_login_attempt(ip)
@@ -293,7 +354,8 @@ def api_accounts_create():
         return jsonify(error=f"رقم الحساب {acc_no} موجود بالفعل"), 400
     acc_id = db.execute(
         "INSERT INTO accounts (acc_no, name, type, opening_balance, budget) VALUES (?,?,?,?,?)",
-        (acc_no, name, (d.get("type") or "").strip(), float(d.get("opening_balance") or 0), float(d.get("budget") or 0)),
+        (acc_no, name, (d.get("type") or "").strip(),
+         money_float(d.get("opening_balance") or 0), money_float(d.get("budget") or 0)),
     )
     db.audit(g.user["full_name"], "إضافة حساب", f"{acc_no} - {name}")
     return jsonify(ok=True, id=acc_id)
@@ -312,7 +374,8 @@ def api_accounts_update(acc_id):
         return jsonify(error=f"رقم الحساب {acc_no} مستخدم بالفعل في حساب آخر"), 400
     db.execute(
         "UPDATE accounts SET acc_no=?, name=?, type=?, opening_balance=?, budget=? WHERE id=?",
-        (acc_no, name, (d.get("type") or "").strip(), float(d.get("opening_balance") or 0), float(d.get("budget") or 0), acc_id),
+        (acc_no, name, (d.get("type") or "").strip(),
+         money_float(d.get("opening_balance") or 0), money_float(d.get("budget") or 0), acc_id),
     )
     db.audit(g.user["full_name"], "تعديل حساب", f"{acc_no} - {name}")
     return jsonify(ok=True)
@@ -357,7 +420,10 @@ def api_accounts_bulk_budget():
     updated = 0
     for item in items:
         acc_id = item.get("id")
-        budget = float(item.get("budget") or 0)
+        try:
+            budget = money_float(item.get("budget") or 0)
+        except (TypeError, ValueError, InvalidOperation):
+            return jsonify(error="قيمة ميزانية غير صحيحة"), 400
         if acc_id:
             db.execute("UPDATE accounts SET budget=? WHERE id=?", (budget, acc_id))
             updated += 1
@@ -378,13 +444,13 @@ def api_accounts_import():
         if existing:
             db.execute(
                 "UPDATE accounts SET name=?, type=?, opening_balance=? WHERE id=?",
-                (r["name"], r["type"], r["opening"], existing["id"]),
+                (r["name"], r["type"], money_float(r["opening"]), existing["id"]),
             )
             updated += 1
         else:
             db.execute(
                 "INSERT INTO accounts (acc_no, name, type, opening_balance) VALUES (?,?,?,?)",
-                (r["acc_no"], r["name"], r["type"], r["opening"]),
+                (r["acc_no"], r["name"], r["type"], money_float(r["opening"])),
             )
             added += 1
     db.audit(g.user["full_name"], "استيراد دليل حسابات",
@@ -435,9 +501,9 @@ def _validate_entry_payload(d):
     for ln in lines:
         try:
             acc_id = int(ln.get("account_id") or 0)
-            debit = round(float(ln.get("debit") or 0), 2)
-            credit = round(float(ln.get("credit") or 0), 2)
-        except (TypeError, ValueError):
+            debit = money(ln.get("debit") or 0)
+            credit = money(ln.get("credit") or 0)
+        except (TypeError, ValueError, InvalidOperation):
             return None, "قيم المدين والدائن غير صحيحة"
         if debit < 0 or credit < 0:
             return None, "لا يُسمح بقيم سالبة"
@@ -447,12 +513,12 @@ def _validate_entry_payload(d):
             continue
         if not db.query_one("SELECT id FROM accounts WHERE id=?", (acc_id,)):
             return None, "أحد السطور بدون حساب صحيح"
-        clean.append({"account_id": acc_id, "debit": debit, "credit": credit})
+        clean.append({"account_id": acc_id, "debit": float(debit), "credit": float(credit)})
     if len(clean) < 2:
         return None, "القيد يحتاج سطرين على الأقل (مدين ودائن)"
-    td = sum(l["debit"] for l in clean)
-    tc = sum(l["credit"] for l in clean)
-    if abs(td - tc) > 0.004:
+    td = dsum(l["debit"] for l in clean)
+    tc = dsum(l["credit"] for l in clean)
+    if td != tc:
         return None, f"القيد غير متوازن: مدين {td:,.2f} ≠ دائن {tc:,.2f}"
     if td <= 0:
         return None, "إجمالي القيد يجب أن يكون أكبر من صفر"
@@ -477,8 +543,8 @@ def _entry_full(entry_id):
            WHERE jl.entry_id=? ORDER BY jl.id""",
         (entry_id,),
     )
-    e["total_debit"] = round(sum(l["debit"] for l in e["lines"]), 2)
-    e["total_credit"] = round(sum(l["credit"] for l in e["lines"]), 2)
+    e["total_debit"] = float(dsum(l["debit"] for l in e["lines"]))
+    e["total_credit"] = float(dsum(l["credit"] for l in e["lines"]))
     return e
 
 
@@ -643,9 +709,9 @@ def api_journal_post(eid):
     lines = db.query(
         "SELECT debit, credit FROM journal_lines WHERE entry_id=?", (eid,)
     )
-    td = round(sum(l["debit"] for l in lines), 2)
-    tc = round(sum(l["credit"] for l in lines), 2)
-    if abs(td - tc) > 0.004:
+    td = dsum(l["debit"] for l in lines)
+    tc = dsum(l["credit"] for l in lines)
+    if td != tc:
         return jsonify(error="لا يمكن ترحيل قيد غير متوازن"), 400
     db.execute("UPDATE journal_entries SET status='posted' WHERE id=?", (eid,))
     db.audit(g.user["full_name"], "ترحيل قيد", f"رقم الحركة {e['movement_no']}")
@@ -693,10 +759,12 @@ def api_journal_import():
                 new_accounts += 1
             else:
                 acc_id = acc["id"]
-            lines.append({"account_id": acc_id, "debit": ln["debit"], "credit": ln["credit"]})
-        td = round(sum(l["debit"] for l in lines), 2)
-        tc = round(sum(l["credit"] for l in lines), 2)
-        balanced = abs(td - tc) <= 0.004
+            lines.append({"account_id": acc_id,
+                          "debit": money_float(ln["debit"]),
+                          "credit": money_float(ln["credit"])})
+        td = dsum(l["debit"] for l in lines)
+        tc = dsum(l["credit"] for l in lines)
+        balanced = td == tc
         status = "posted" if (balanced and post_flag) else "draft"
         if not balanced:
             drafts_count += 1
@@ -742,7 +810,7 @@ def ledger_query(acc_no, f, t, region, limit=None, offset=None):
     acc = db.query_one("SELECT * FROM accounts WHERE acc_no=?", (acc_no,))
     if not acc:
         return None, "رقم الحساب غير موجود"
-    opening_net = acc["opening_balance"]
+    opening_net = money(acc["opening_balance"])
     sql_open = """SELECT COALESCE(SUM(jl.debit - jl.credit),0) s
                   FROM journal_lines jl JOIN journal_entries je ON je.id=jl.entry_id
                   WHERE jl.account_id=? AND je.status='posted'"""
@@ -753,7 +821,7 @@ def ledger_query(acc_no, f, t, region, limit=None, offset=None):
     if f:
         sql_open += " AND je.entry_date < ?"
         args_o.append(f)
-    opening_net += (db.query_one(sql_open, args_o)["s"] or 0)
+    opening_net += money(db.query_one(sql_open, args_o)["s"] or 0)
 
     where_p = ["jl.account_id = ?", "je.status = 'posted'"]
     args_p = [acc["id"]]
@@ -776,24 +844,25 @@ def ledger_query(acc_no, f, t, region, limit=None, offset=None):
         query += " LIMIT ? OFFSET ?"
         args_p = args_p + [limit, offset if offset else 0]
     rows = db.query(query, args_p)
-    balance = round(opening_net, 2)
-    td = tc = 0.0
+    balance = money(opening_net)
+    td = tc = Decimal("0")
     out = []
     for rw in rows:
-        rw["debit"] = round(rw["debit"], 2)
-        rw["credit"] = round(rw["credit"], 2)
-        td += rw["debit"]
-        tc += rw["credit"]
-        balance = round(balance + rw["debit"] - rw["credit"], 2)
-        rw["balance"] = balance
+        rw["debit"] = money_float(rw["debit"])
+        rw["credit"] = money_float(rw["credit"])
+        td += money(rw["debit"])
+        tc += money(rw["credit"])
+        balance = balance + money(rw["debit"]) - money(rw["credit"])
+        rw["balance"] = float(balance)
         out.append(rw)
-    totals = {"debit": round(td, 2), "credit": round(tc, 2), "balance": round(balance, 2)}
+    totals = {"debit": float(td), "credit": float(tc), "balance": float(balance)}
     count_args = args_p[:-2] if limit is not None else args_p
     total_count = db.query_one(
         f"SELECT COUNT(*) c FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id WHERE {where_clause}",
         count_args
     )["c"]
-    return {"account": acc, "opening": round(opening_net, 2), "rows": out, "totals": totals, "total": total_count}, None
+    return {"account": acc, "opening": float(money(opening_net)), "rows": out,
+            "totals": totals, "total": total_count}, None
 
 
 @app.route("/api/ledger")
@@ -861,20 +930,22 @@ def trial_query(f, t, region):
         )
     }
 
-    rows, tot = [], {"o_debit": 0.0, "o_credit": 0.0, "p_debit": 0.0,
-                     "p_credit": 0.0, "f_debit": 0.0, "f_credit": 0.0}
+    rows, tot = [], {"o_debit": Decimal("0"), "o_credit": Decimal("0"),
+                     "p_debit": Decimal("0"), "p_credit": Decimal("0"),
+                     "f_debit": Decimal("0"), "f_credit": Decimal("0")}
     for o in openings:
-        pd = round((period.get(o["id"], {}).get("d") or 0), 2)
-        pc = round((period.get(o["id"], {}).get("c") or 0), 2)
-        net_open = round((o["ob"] or 0) + (o["pre"] or 0), 2)
-        od = net_open if net_open > 0 else 0.0
-        oc = -net_open if net_open < 0 else 0.0
-        net_final = round(net_open + pd - pc, 2)
-        fd = net_final if net_final > 0 else 0.0
-        fc = -net_final if net_final < 0 else 0.0
+        pd = money(period.get(o["id"], {}).get("d") or 0)
+        pc = money(period.get(o["id"], {}).get("c") or 0)
+        net_open = money(o["ob"] or 0) + money(o["pre"] or 0)
+        od = net_open if net_open > 0 else Decimal("0")
+        oc = -net_open if net_open < 0 else Decimal("0")
+        net_final = net_open + pd - pc
+        fd = net_final if net_final > 0 else Decimal("0")
+        fc = -net_final if net_final < 0 else Decimal("0")
         if od == 0 and oc == 0 and pd == 0 and pc == 0:
             continue
-        rows.append([o["acc_no"], o["name"], od, oc, pd, pc, fd, fc])
+        rows.append([o["acc_no"], o["name"], float(od), float(oc),
+                     float(pd), float(pc), float(fd), float(fc)])
         tot["o_debit"] += od
         tot["o_credit"] += oc
         tot["p_debit"] += pd
@@ -884,8 +955,8 @@ def trial_query(f, t, region):
 
     rows.sort(key=lambda r: (len(r[0]), r[0]))
     for k in tot:
-        tot[k] = round(tot[k], 2)
-    balanced = abs(tot["p_debit"] - tot["p_credit"]) <= 0.01
+        tot[k] = float(tot[k])
+    balanced = tot["p_debit"] == tot["p_credit"]
     return {"rows": rows, "totals": tot, "balanced": balanced}
 
 
@@ -940,11 +1011,12 @@ def api_budget():
                 GROUP BY a.id""",
             params + [a["id"] for a in accounts],
         )
-        actuals = {r["id"]: {"debit": round(r["actual_debit"], 2), "credit": round(r["actual_credit"], 2)} for r in rows}
+        actuals = {r["id"]: {"debit": money_float(r["actual_debit"]),
+                             "credit": money_float(r["actual_credit"])} for r in rows}
 
     results = []
-    total_budget = 0
-    total_actual = 0
+    total_budget = Decimal("0")
+    total_actual = Decimal("0")
     for a in accounts:
         if acc_type and a["type"] != acc_type:
             continue
@@ -956,9 +1028,9 @@ def api_budget():
             actual = act["credit"]
         else:
             actual = act["debit"] - act["credit"]
-        actual = round(actual, 2)
-        variance = round(budget - actual, 2)
-        pct = round((actual / budget * 100) if budget else 0, 1)
+        actual = money_float(actual)
+        variance = float(money(budget) - money(actual))
+        pct = round((actual / float(budget) * 100) if budget else 0, 1)
         if budget == 0:
             status = "بدون ميزانية"
         elif pct <= 70:
@@ -971,19 +1043,19 @@ def api_budget():
             status = "يزيد قليلاً"
         else:
             status = "تجاوز الحد"
-        total_budget += budget
-        total_actual += actual
+        total_budget += money(budget)
+        total_actual += money(actual)
         results.append({
             "id": a["id"], "acc_no": a["acc_no"], "name": a["name"],
             "type": a["type"], "budget": budget, "actual": actual,
             "variance": variance, "pct": pct, "status": status,
         })
 
-    total_var = round(total_budget - total_actual, 2)
-    total_pct = round((total_actual / total_budget * 100) if total_budget else 0, 1)
+    total_var = float(total_budget - total_actual)
+    total_pct = round((float(total_actual) / float(total_budget) * 100) if total_budget else 0, 1)
     return jsonify(
         entries=results,
-        summary={"budget": total_budget, "actual": total_actual,
+        summary={"budget": float(total_budget), "actual": float(total_actual),
                  "variance": total_var, "pct": total_pct},
     )
 
@@ -1021,20 +1093,19 @@ def income_query(f, t, region):
         params,
     )
     revenues, expenses = [], []
-    tot_r = tot_e = 0.0
+    tot_r = tot_e = Decimal("0")
     for r in rows:
         if r["type"] == "إيرادات":
-            amt = round(r["c"] - r["d"], 2)
-            revenues.append({"acc_no": r["acc_no"], "name": r["name"], "amount": amt})
+            amt = money(money(r["c"]) - money(r["d"]))
+            revenues.append({"acc_no": r["acc_no"], "name": r["name"], "amount": float(amt)})
             tot_r += amt
         else:
-            amt = round(r["d"] - r["c"], 2)
-            expenses.append({"acc_no": r["acc_no"], "name": r["name"], "amount": amt})
+            amt = money(money(r["d"]) - money(r["c"]))
+            expenses.append({"acc_no": r["acc_no"], "name": r["name"], "amount": float(amt)})
             tot_e += amt
-    tot_r, tot_e = round(tot_r, 2), round(tot_e, 2)
-    return {"revenues": revenues, "revenues_total": tot_r,
-            "expenses": expenses, "expenses_total": tot_e,
-            "net": round(tot_r - tot_e, 2)}
+    return {"revenues": revenues, "revenues_total": float(tot_r),
+            "expenses": expenses, "expenses_total": float(tot_e),
+            "net": float(tot_r - tot_e)}
 
 
 def _balances_asof(t, region):
@@ -1059,39 +1130,39 @@ def _balances_asof(t, region):
         params,
     )
     return {r["acc_no"]: {"id": r["id"], "acc_no": r["acc_no"], "name": r["name"],
-                          "type": r["type"], "amount": round((r["ob"] or 0) + (r["mv"] or 0), 2)}
+                          "type": r["type"],
+                          "amount": float(money(r["ob"] or 0) + money(r["mv"] or 0))}
             for r in rows}
 
 
 def balance_query(f, t, region):
     bal = _balances_asof(t, region)
     assets, liab_eq = [], []
-    tot_a = tot_l = 0.0
+    tot_a = tot_l = Decimal("0")
     for a in bal.values():
         if a["type"] == "أصول":
             assets.append(a)
-            tot_a += a["amount"]
+            tot_a += money(a["amount"])
         elif a["type"] in ("خصوم", "حقوق ملكية"):
             # رصيد الخصوم/حقوق الملكية الطبيعي دائن (سالب في الاتجاه المحاسبي)
             # فيُعرض بقيمته الموجبة في التقرير
             row = dict(a, amount=abs(a["amount"]))
             liab_eq.append(row)
-            tot_l += row["amount"]
-    net_cum = 0.0
+            tot_l += money(row["amount"])
+    net_cum = Decimal("0")
     for a in bal.values():
         if a["type"] == "إيرادات":
-            net_cum += -a["amount"]   # الرصيد الدائن لإيراد = قيمة موجبة
+            net_cum += -money(a["amount"])   # الرصيد الدائن لإيراد = قيمة موجبة
         elif a["type"] == "مصروفات":
-            net_cum -= a["amount"]    # الرصيد المدين لمصروف
-    net_cum = round(net_cum, 2)
+            net_cum -= money(a["amount"])    # الرصيد المدين لمصروف
     net_period = income_query(f, t, region)["net"]
-    total_with_income = round(tot_l + net_cum, 2)
-    diff = round(tot_a - total_with_income, 2)
-    return {"assets": assets, "assets_total": round(tot_a, 2),
-            "liabilities_equity": liab_eq, "liab_equity_total": round(tot_l, 2),
-            "net_cumulative": net_cum, "net_period": net_period,
-            "total_with_income": total_with_income, "difference": diff,
-            "balanced": abs(diff) <= 0.02}
+    total_with_income = tot_l + net_cum
+    diff = tot_a - total_with_income
+    return {"assets": assets, "assets_total": float(tot_a),
+            "liabilities_equity": liab_eq, "liab_equity_total": float(tot_l),
+            "net_cumulative": float(net_cum), "net_period": net_period,
+            "total_with_income": float(total_with_income), "difference": float(diff),
+            "balanced": diff == 0}
 
 
 def cashflow_query(f, t, region):
@@ -1101,10 +1172,11 @@ def cashflow_query(f, t, region):
              AND (name LIKE '%صندوق%' OR name LIKE '%بنك%' OR name LIKE '%نقد%')
            ORDER BY CAST(acc_no AS INTEGER), acc_no"""
     )
-    rows, tot = [], {"opening": 0.0, "inflow": 0.0, "outflow": 0.0, "closing": 0.0}
+    rows, tot = [], {"opening": Decimal("0"), "inflow": Decimal("0"),
+                     "outflow": Decimal("0"), "closing": Decimal("0")}
     for a in cash:
         ob = db.query_one("SELECT opening_balance FROM accounts WHERE id=?", (a["id"],))["opening_balance"] or 0
-        opening = ob
+        opening = money(ob)
         if region or f:
             cond = ["jl.account_id=?", "je.status='posted'"]
             params = [a["id"]]
@@ -1115,11 +1187,11 @@ def cashflow_query(f, t, region):
                 cond.append("je.region=?")
                 params.append(region)
             where_clause = " AND ".join(cond)
-            opening += (db.query_one(
+            opening += money(db.query_one(
                 f"SELECT COALESCE(SUM(jl.debit - jl.credit), 0) s FROM journal_lines jl "
                 f"JOIN journal_entries je ON je.id = jl.entry_id WHERE {where_clause}",
                 params)["s"] or 0)
-        inflow = outflow = 0.0
+        inflow = outflow = Decimal("0")
         cond = ["jl.account_id=?", "je.status='posted'"]
         params = [a["id"]]
         if f:
@@ -1139,18 +1211,17 @@ def cashflow_query(f, t, region):
                WHERE {where_clause}""",
             params,
         )
-        inflow, outflow = round(s["i"], 2), round(s["o"], 2)
-        opening = round(opening, 2)
-        closing = round(opening + inflow - outflow, 2)
-        rows.append({"acc_no": a["acc_no"], "name": a["name"], "opening": opening,
-                     "inflow": inflow, "outflow": outflow, "closing": closing})
+        inflow, outflow = money(s["i"]), money(s["o"])
+        closing = opening + inflow - outflow
+        rows.append({"acc_no": a["acc_no"], "name": a["name"], "opening": float(opening),
+                     "inflow": float(inflow), "outflow": float(outflow), "closing": float(closing)})
         tot["opening"] += opening
         tot["inflow"] += inflow
         tot["outflow"] += outflow
         tot["closing"] += closing
     for k in tot:
-        tot[k] = round(tot[k], 2)
-    return {"rows": rows, "totals": tot, "net_flow": round(tot["inflow"] - tot["outflow"], 2)}
+        tot[k] = float(tot[k])
+    return {"rows": rows, "totals": tot, "net_flow": float(tot["inflow"] - tot["outflow"])}
 
 
 @app.route("/income-statement")
@@ -1296,8 +1367,8 @@ def api_dashboard():
            FROM journal_lines jl JOIN journal_entries je ON je.id=jl.entry_id
            WHERE je.status='posted'"""
     )
-    stats["total_debit"] = round(sums["d"], 2)
-    stats["total_credit"] = round(sums["c"], 2)
+    stats["total_debit"] = money_float(sums["d"])
+    stats["total_credit"] = money_float(sums["c"])
     recent_ids = db.query(
         "SELECT id FROM journal_entries ORDER BY id DESC LIMIT 8"
     )
@@ -1628,11 +1699,12 @@ def export_budget_xlsx():
                 GROUP BY a.id""",
             params + [a["id"] for a in accounts],
         )
-        actuals = {r["id"]: {"debit": round(r["actual_debit"], 2), "credit": round(r["actual_credit"], 2)} for r in rows}
+        actuals = {r["id"]: {"debit": money_float(r["actual_debit"]),
+                             "credit": money_float(r["actual_credit"])} for r in rows}
 
     entries = []
-    total_budget = 0
-    total_actual = 0
+    total_budget = Decimal("0")
+    total_actual = Decimal("0")
     for a in accounts:
         if acc_type and a["type"] != acc_type:
             continue
@@ -1644,9 +1716,9 @@ def export_budget_xlsx():
             actual = act["credit"]
         else:
             actual = act["debit"] - act["credit"]
-        actual = round(actual, 2)
-        variance = round(budget - actual, 2)
-        pct = round((actual / budget * 100) if budget else 0, 1)
+        actual = money_float(actual)
+        variance = float(money(budget) - money(actual))
+        pct = round((actual / float(budget) * 100) if budget else 0, 1)
         if budget == 0:
             status = "بدون ميزانية"
         elif pct <= 70:
@@ -1659,15 +1731,16 @@ def export_budget_xlsx():
             status = "يزيد قليلاً"
         else:
             status = "تجاوز الحد"
-        total_budget += budget
-        total_actual += actual
+        total_budget += money(budget)
+        total_actual += money(actual)
         entries.append({"acc_no": a["acc_no"], "name": a["name"], "type": a["type"],
                          "budget": budget, "actual": actual, "variance": variance,
                          "pct": pct, "status": status})
 
-    total_var = round(total_budget - total_actual, 2)
-    total_pct = round((total_actual / total_budget * 100) if total_budget else 0, 1)
-    summary = {"budget": total_budget, "actual": total_actual, "variance": total_var, "pct": total_pct}
+    total_var = float(total_budget - total_actual)
+    total_pct = round((float(total_actual) / float(total_budget) * 100) if total_budget else 0, 1)
+    summary = {"budget": float(total_budget), "actual": float(total_actual),
+               "variance": total_var, "pct": total_pct}
     extra = f"المنطقة: {region}" if region else ""
     buf = xl.export_budget(entries, summary, db.get_setting("company_name"), extra,
                            acc_user=g.user["full_name"], signatures=_signatures())
@@ -1700,39 +1773,3 @@ def template_journal():
     return send_file(xl.blank_template_journal(), as_attachment=True,
                      download_name="دفتر اليومية.xlsx",
                      mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-
-# ------------------------------------------------------------------
-if __name__ == "__main__":
-    import logging
-    from logging.handlers import RotatingFileHandler
-
-    db.init_db()
-    db.auto_monthly_backup()
-
-    # تسجيل الأحداث في ملف بدل الشاشة (للتشغيل بدون نافذة CMD)
-    INSTANCE_DIR = db.INSTANCE_DIR
-    _handler = RotatingFileHandler(
-        INSTANCE_DIR / "server.log", maxBytes=1_000_000,
-        backupCount=2, encoding="utf-8",
-    )
-    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logging.getLogger("werkzeug").addHandler(_handler)
-    logging.getLogger("werkzeug").setLevel(logging.WARNING)
-
-    import socket
-    try:
-        ip = socket.gethostbyname(socket.gethostname())
-    except OSError:
-        ip = "127.0.0.1"
-
-    import os as _os
-    PORT = int(_os.environ.get("PORT", "5000"))
-
-    # في النسخة المجمّعة (EXE) نفتح المتصفح تلقائيًا بعد إقلاع السيرفر
-    if getattr(sys, "frozen", False):
-        import threading
-        import webbrowser
-        threading.Timer(2.0, lambda: webbrowser.open(f"http://localhost:{PORT}")).start()
-
-    app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)

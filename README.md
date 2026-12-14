@@ -17,9 +17,20 @@
 ## التشغيل
 ```bash
 pip install -r requirements.txt
-python app.py
+waitress-serve --listen=127.0.0.1:8000 wsgi:application
 ```
-ثم افتح `http://localhost:5000`
+ثم افتح `http://127.0.0.1:8000`
+
+طريقة التشغيل واحدة فقط: `wsgi.py` هو نقطة الدخول (`wsgi:application`)، و`app.py` لم يعد يشغّل سيرفر تطوير داخلي.
+- على PythonAnywhere: وجّه ملف الـWSGI ليستورد `application` من `wsgi.py`.
+- على لينكس/سيرفر: `gunicorn -b 127.0.0.1:8000 wsgi:application`.
+- متغير `SMART_INSTANCE_DIR` (اختياري) يحدد مجلد قاعدة البيانات بدل `instance/` — يستخدمه سكربت الاختبار لقاعدة مؤقتة.
+
+### اختبار الدخان
+```bash
+python test_system.py
+```
+السكربت يشغّل نسخة معزولة على قاعدة بيانات مؤقتة (منفذ حر) ثم يقفلها. لتجربة سيرفر شغّال بالفعل: `TEST_BASE=http://127.0.0.1:8000 python test_system.py`.
 
 دخول تجريبي:
 `admin / admin123` (مدير) — `ahmed / ahmed123` (محاسب) — `viewer / viewer123` (مشاهدة)

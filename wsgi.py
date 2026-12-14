@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
-"""ملف تشغيل للنشر على استضافة سحابية (PythonAnywhere / gunicorn)
+"""ملف تشغيل للنشر على استضافة سحابية (PythonAnywhere / gunicorn / waitress)
 
 يعمل مع متغير SMART_BASE للمجلد الذي يحتوي app.py
 على PythonAnywhere يكون افتراضيا /home/<username>/SmartAccounting
+
+التشغيل محليًا أو على سيرفر:
+    waitress-serve --listen=127.0.0.1:8000 wsgi:application
+    gunicorn -b 127.0.0.1:8000 wsgi:application
 """
 import os
 import sys
@@ -19,6 +23,3 @@ import database as db
 db.init_db()
 
 from app import app as application  # noqa: E402
-
-if __name__ == "__main__":
-    application.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), debug=False)

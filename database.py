@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """قاعدة البيانات SQLite — نظام الحسابات المتكامل"""
+import os
 import re
 import shutil
 import sqlite3
@@ -15,7 +16,8 @@ if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).parent
 else:
     BASE_DIR = Path(__file__).parent
-INSTANCE_DIR = BASE_DIR / "instance"
+# SMART_INSTANCE_DIR يسمح بتشغيل نسخة معزولة (اختبارات أو نشر بمجلد بيانات خارجي)
+INSTANCE_DIR = Path(os.environ.get("SMART_INSTANCE_DIR") or (BASE_DIR / "instance"))
 DB_PATH = INSTANCE_DIR / "accounting.db"
 SECRET_PATH = INSTANCE_DIR / "secret.key"
 BACKUP_DIR = INSTANCE_DIR / "backups"
@@ -267,6 +269,10 @@ def set_setting(key, value):
         "INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, str(value)),
     )
+
+
+def delete_setting(key):
+    execute("DELETE FROM settings WHERE key=?", (key,))
 
 
 # ------------------------------------------------------------------
