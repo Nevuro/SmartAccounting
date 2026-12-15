@@ -64,11 +64,28 @@ else:
 app = Flask(__name__,
             template_folder=os.path.join(_RES_DIR, "templates"),
             static_folder=os.path.join(_RES_DIR, "static"))
+
+
+def _env_flag(name, default=True):
+    """قيمة منطقية من متغير بيئة. الفراغ أو غياب المتغير = القيمة الافتراضية."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+# كوكي الجلسة Secure: مفعّل افتراضيًا، والمتصفح لا يرسله إلا عبر https.
+# على شبكة محلية بـhttp فقط (جهاز آخر يفتح http://192.168.x.x:8000) المتصفح
+# لا يرسل الكوكي أبدًا فيفشل الدخول بصمت ويرجع لصفحة الدخول كل مرة.
+# للحالة دي فقط: SMART_COOKIE_SECURE=0 — وده بيضعّف الأمان، اقرأ README.
+COOKIE_SECURE = _env_flag("SMART_COOKIE_SECURE", True)
+
 app.secret_key = db.load_secret()
 app.permanent_session_lifetime = timedelta(hours=12)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=COOKIE_SECURE,
     MAX_CONTENT_LENGTH=10 * 1024 * 1024,  # 10MB upload limit
 )
 
@@ -83,16 +100,26 @@ csp = {
     "img-src": "'self' data:",
     "connect-src": "'self'",
 }
+# session_cookie_secure يُمرَّر لتاليسمان نفسه: هو يعيد ضبط
+# app.config['SESSION_COOKIE_SECURE']=True في كل طلب لو تُرك على الافتراضي،
+# فيتجاهل إعداد التطبيق أعلاه.
 Talisman(
     app,
     force_https=False,
     strict_transport_security=False,
+    session_cookie_secure=COOKIE_SECURE,
     content_security_policy=csp,
     referrer_policy="strict-origin-when-cross-origin",
     x_content_type_options=True,
     x_xss_protection=True,
     frame_options="DENY",
 )
+
+if not COOKIE_SECURE:
+    app.logger.warning(
+        "SMART_COOKIE_SECURE=0: كوكي الجلسة يُرسل بدون Secure — مقبول فقط على "
+        "شبكة محلية عبر http. لا تستخدم هذا الإعداد على سيرفر إنترنت/https."
+    )
 
 # ------------------------------------------------------------------
 # Rate limiting بسيط — محفوظ في جدول settings (مشترك بين كل العمليات)
