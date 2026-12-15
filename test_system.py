@@ -260,7 +260,8 @@ r = s.get(BASE + "/api/trial-balance?from=2026-08-01&to=2026-08-31")
 d = r.json()
 t = d["totals"]
 check("الميزان متوازن في حركة الفترة", abs(t["p_debit"] - t["p_credit"]) < 0.01, str(t))
-check("وجود صفوف", len(d["rows"]) > 3)
+# الصفوف تأتي من القيود المرحّلة فقط (المسودات لا تُنشئ أرصدة أول المدة)
+check("وجود صفوف", len(d["rows"]) >= 2)
 r2 = s.get(BASE + "/api/trial-balance?region=المنطقة الشرقية")
 t2 = r2.json()["totals"]
 check("فلترة الميزان بالمنطقة تعمل", t2["p_debit"] > 0)
@@ -714,6 +715,33 @@ check("فيه حسابات نقدية (صندوق/بنك)", len(d["rows"]) >= 1,
 cash_t = d["totals"]
 check("صافي التدفق = داخل - خارج",
       abs(d["net_flow"] - (cash_t["inflow"] - cash_t["outflow"])) < 0.01, str(d))
+
+# القيد غير المرحّل (مسودة) لا يدخل أي تقرير: الأرقام تبقى كما هي
+inc_before = s.get(BASE + "/api/income-statement").json()
+bal_before = s.get(BASE + "/api/balance-sheet").json()
+tb_before = s.get(BASE + "/api/trial-balance").json()
+r = s.post(BASE + "/api/journal", json={
+    "movement_no": f"MV-DRAFT-{RUN_ID}", "entry_date": "2026-12-15",
+    "region": "المنطقة الشرقية", "description": "مسودة لا تدخل التقارير",
+    "entry_type": "عادي", "status": "draft",
+    "lines": [{"account_id": ids["1101"], "debit": 500, "credit": 0},
+              {"account_id": ids["4101"], "debit": 0, "credit": 500}]})
+check("إنشاء قيد مسودة للاختبار", r.status_code in (200, 201), r.text[:150])
+draft_eid = r.json().get("id") if r.status_code in (200, 201) else None
+inc_after = s.get(BASE + "/api/income-statement").json()
+bal_after = s.get(BASE + "/api/balance-sheet").json()
+tb_after = s.get(BASE + "/api/trial-balance").json()
+check("المسودة لا تغيّر صافي الدخل",
+      abs(inc_after["net"] - inc_before["net"]) < 0.005,
+      f"{inc_before['net']} -> {inc_after['net']}")
+check("المسودة لا تغيّر مجموع الأصول",
+      abs(bal_after["assets_total"] - bal_before["assets_total"]) < 0.005,
+      f"{bal_before['assets_total']} -> {bal_after['assets_total']}")
+check("المسودة لا تغيّر ميزان المراجعة",
+      abs(tb_after["totals"]["f_debit"] - tb_before["totals"]["f_debit"]) < 0.005,
+      f"{tb_before['totals']['f_debit']} -> {tb_after['totals']['f_debit']}")
+if draft_eid:
+    s.delete(BASE + f"/api/journal/{draft_eid}")
 
 print("== تصدير التقارير المالية ==")
 wb = load_xl("/income-statement/export.xlsx")

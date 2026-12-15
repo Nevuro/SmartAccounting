@@ -896,12 +896,16 @@ def trial_query(f, t, region):
         args.append(f)
     where_clause = " AND ".join(where_parts)
 
+    # سطور القيود المرحّلة فقط: شرط الحالة يوضع داخل مجموعة السطور نفسها،
+    # لا في ON لـLEFT JOIN — وإلا بقيت سطور المسودات محسوبة (je يظهر NULL).
     openings = db.query(
         f"""SELECT a.id, a.acc_no, a.name, a.opening_balance ob,
                    COALESCE(SUM(jl.debit - jl.credit),0) pre
            FROM accounts a
-           LEFT JOIN journal_lines jl ON jl.account_id=a.id
-           LEFT JOIN journal_entries je ON je.id=jl.entry_id AND {where_clause}
+           LEFT JOIN (SELECT jl.account_id, jl.debit, jl.credit
+                      FROM journal_lines jl
+                      JOIN journal_entries je ON je.id = jl.entry_id
+                      WHERE {where_clause}) jl ON jl.account_id = a.id
            GROUP BY a.id""",
         args,
     )
@@ -1005,8 +1009,10 @@ def api_budget():
                        COALESCE(SUM(CASE WHEN jl.debit > 0 THEN jl.debit ELSE 0 END), 0) actual_debit,
                        COALESCE(SUM(CASE WHEN jl.credit > 0 THEN jl.credit ELSE 0 END), 0) actual_credit
                 FROM accounts a
-                LEFT JOIN journal_lines jl ON jl.account_id = a.id
-                LEFT JOIN journal_entries je ON je.id = jl.entry_id AND {where}
+                LEFT JOIN (SELECT jl.account_id, jl.debit, jl.credit
+                           FROM journal_lines jl
+                           JOIN journal_entries je ON je.id = jl.entry_id
+                           WHERE {where}) jl ON jl.account_id = a.id
                 WHERE a.id IN ({placeholders})
                 GROUP BY a.id""",
             params + [a["id"] for a in accounts],
@@ -1081,12 +1087,16 @@ def _posted_filter_parts(f, t, region):
 
 def income_query(f, t, region):
     where, params = _posted_filter_parts(f, t, region)
+    # سطور القيود المرحّلة فقط: شرط الحالة يوضع داخل مجموعة السطور نفسها،
+    # لا في ON لـLEFT JOIN — وإلا بقيت سطور المسودات محسوبة (je يظهر NULL).
     rows = db.query(
         f"""SELECT a.id, a.acc_no, a.name, a.type,
                    COALESCE(SUM(jl.debit), 0) d, COALESCE(SUM(jl.credit), 0) c
             FROM accounts a
-            LEFT JOIN journal_lines jl ON jl.account_id = a.id
-            LEFT JOIN journal_entries je ON je.id = jl.entry_id AND {' AND '.join(where)}
+            LEFT JOIN (SELECT jl.account_id, jl.debit, jl.credit
+                       FROM journal_lines jl
+                       JOIN journal_entries je ON je.id = jl.entry_id
+                       WHERE {' AND '.join(where)}) jl ON jl.account_id = a.id
             WHERE a.type IN ('إيرادات', 'مصروفات')
             GROUP BY a.id
             ORDER BY CAST(a.acc_no AS INTEGER), a.acc_no""",
@@ -1119,12 +1129,16 @@ def _balances_asof(t, region):
         where.append("je.entry_date<=?")
         params.append(t)
     cond = " AND ".join(where)
+    # سطور القيود المرحّلة فقط: شرط الحالة يوضع داخل مجموعة السطور نفسها،
+    # لا في ON لـLEFT JOIN — وإلا بقيت سطور المسودات محسوبة (je يظهر NULL).
     rows = db.query(
         f"""SELECT a.id, a.acc_no, a.name, a.type, a.opening_balance ob,
                    COALESCE(SUM(jl.debit - jl.credit), 0) mv
            FROM accounts a
-           LEFT JOIN journal_lines jl ON jl.account_id = a.id
-           LEFT JOIN journal_entries je ON je.id = jl.entry_id AND {cond}
+           LEFT JOIN (SELECT jl.account_id, jl.debit, jl.credit
+                      FROM journal_lines jl
+                      JOIN journal_entries je ON je.id = jl.entry_id
+                      WHERE {cond}) jl ON jl.account_id = a.id
            GROUP BY a.id
            ORDER BY CAST(a.acc_no AS INTEGER), a.acc_no""",
         params,
@@ -1693,8 +1707,10 @@ def export_budget_xlsx():
                        COALESCE(SUM(CASE WHEN jl.debit > 0 THEN jl.debit ELSE 0 END), 0) actual_debit,
                        COALESCE(SUM(CASE WHEN jl.credit > 0 THEN jl.credit ELSE 0 END), 0) actual_credit
                 FROM accounts a
-                LEFT JOIN journal_lines jl ON jl.account_id = a.id
-                LEFT JOIN journal_entries je ON je.id = jl.entry_id AND {where}
+                LEFT JOIN (SELECT jl.account_id, jl.debit, jl.credit
+                           FROM journal_lines jl
+                           JOIN journal_entries je ON je.id = jl.entry_id
+                           WHERE {where}) jl ON jl.account_id = a.id
                 WHERE a.id IN ({placeholders})
                 GROUP BY a.id""",
             params + [a["id"] for a in accounts],
